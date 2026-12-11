@@ -2529,14 +2529,29 @@ export default function groups(kit) {
         row.fills += n;
         byDay.set(date, row);
       }
-      const catRows = [...byDay.values()].sort((a, b) => a.date.localeCompare(b.date));
+      // DefiLlama's face value is the day's complete total; what the per-market data has not seen (markets that settled before
+      // this dashboard tracked them) is shown as Unattributed, so every day adds up to the exact total.
+      const faceBy = new Map(data.face.map(([d, v]) => [d, v]));
+      const liveCov = data.live?.coverage ?? {};
+      for (const [date, v] of faceBy) { const row = byDay.get(date) ?? { date, fills: 0 }; byDay.set(date, row); }
+      for (const row of byDay.values()) {
+        const known = Object.keys(HIP4_CATS).reduce((t, c) => t + (row[c] ?? 0), 0);
+        const all = faceBy.get(row.date);
+        if (all != null) row.Unattributed = Math.max(0, all - known);
+        row.full = (liveCov[row.date] ?? 0) >= 0.99;
+      }
+      const catRows = [...byDay.values()].filter(r => r.date < today && faceBy.has(r.date)).sort((a, b) => a.date.localeCompare(b.date));
       const lastCat = catRows.at(-1);
       const hd = (data.hd ?? []).filter(r => r.date < today);
       const hdLast = hd.at(-1);
       const sumHd = (k, n) => total(n ? hd.slice(-n) : hd, r => r[k]);
+      const paidBy = new Map(data.volume.map(([d, v]) => [d, v]));
+      const volRows = data.face.map(([date, face]) => ({ date, face, paid: paidBy.get(date) ?? null }));
+      const sumV = (k, n) => total(n ? volRows.slice(-n) : volRows, r => r[k] ?? 0);
+      const vLast = volRows.at(-1);
       group.body.append(tiles([
-        { label: 'Volume · all-time', value: usd(sumHd('volume')), detail: `Hypedexer · since ${dateLabel(hd[0]?.date, true)} · ${dateLabel(hdLast?.date, true)}: ${usd(hdLast?.volume)}`, accent: 'accent' },
-        { label: 'Volume · 30d', value: usd(sumHd('volume', 30)), detail: `7d ${usd(sumHd('volume', 7))} · DefiLlama all-time ${usd(total(data.volume, r => r[1]))}` },
+        { label: 'Volume · all-time', value: usd(sumV('face')), detail: `face value, trading only · dollars traded ${usd(sumV('paid'))}`, accent: 'accent' },
+        { label: 'Volume · 30d', value: usd(sumV('face', 30)), detail: `7d ${usd(sumV('face', 7))} · ${dateLabel(vLast?.date, true)}: ${usd(vLast?.face)}` },
         { label: 'Fills · all-time', value: compactCount(sumHd('fills')), detail: `${dateLabel(hdLast?.date, true)}: ${count(hdLast?.fills)}` },
         { label: 'Fees · all-time', value: usd(sumHd('fees')), detail: `30d ${usd(sumHd('fees', 30))} · DefiLlama builder-code fees ${usd(total(data.fees, r => r.builder))}` },
         { label: 'Daily active traders', value: count(hdLast?.traders), detail: `${dateLabel(hdLast?.date, true)} · 30d avg ${count(Math.round(sumHd('traders', 30) / Math.min(30, hd.length || 1)))}` },
@@ -2544,11 +2559,22 @@ export default function groups(kit) {
       ]));
 
       group.body.append(element('h3', 'cl-section', 'Volume, fees & activity'));
-      const volume = dailyChart({ title: 'Daily volume', note: 'HIP-4 outcome market volume per UTC day (Hypedexer).', rows: hd, series: [{ key: 'volume', label: 'Volume', color: '#50d2c1' }], word: 'traded in range', defaultRange: 'all' });
-      const cats = Object.keys(HIP4_CATS).filter(c => catRows.some(r => r[c] > 0));
+      const volume = flexChart({
+        title: 'Daily volume', note: 'Face value: $1 per contract traded, counted once per trade (hl.eco\'s, Kalshi\'s and Polymarket\'s convention). Dollars traded: the price paid, once per trade. Mints, burns and settlement payouts are not volume.',
+        rows: volRows, defaultRange: 'all', units: { face: 'Face value', paid: 'Dollars traded' }, dualTooltip: true,
+        series: [{ key: 'v', label: 'Volume', color: '#50d2c1' }], value: (row, key, unit) => row[unit],
+        format: (v, unit, full) => full ? usdFull(v) : usd(v),
+        onDraw({ buckets, summary, foot, state }) {
+          const all = total(buckets, b => b.raw.v ?? 0);
+          const peak = buckets.reduce((b, x) => !b || (x.raw.v ?? 0) > (b.raw.v ?? 0) ? x : b, null);
+          summary.innerHTML = `<span class="cl-big">${usd(all)}</span> &nbsp;${state.unit === 'face' ? 'face value' : 'dollars traded'} in range`;
+          footCells(foot, [['Total · in range', usdFull(all), true], ['Average per bar', usdFull(all / Math.max(1, buckets.length))], ['Peak', `${usdFull(peak?.raw.v)} · ${peak ? dateLabel(peak.first, true) : ''}`], ['Latest', usdFull(buckets.at(-1)?.raw.v)]]);
+        },
+      });
+      const cats = [...Object.keys(HIP4_CATS).filter(c => catRows.some(r => r[c] > 0)), 'Unattributed'];
       const catChart = catRows.length > 1 ? dailyChart({
-        title: 'Volume by category · face value', note: 'Contracts traded × $1 (hl.eco and Polymarket\'s convention), per category. Click a legend item to filter. Covers markets saved by this dashboard (since Dec 10, 2026) plus those still listed, so older days miss settled markets.',
-        rows: catRows, series: cats.map(c => ({ key: c, label: c, color: HIP4_CATS[c] })), modes: ['stacked', 'share', 'cumulative'], word: 'face value in range',
+        title: 'Volume by category · face value', note: `Contracts traded × $1 per category; each day adds up to DefiLlama's face-value total. Unattributed = markets that settled before this dashboard saw them. From ${dateLabel(dayOf(data.live?.since ?? Date.now()), true)} every trade is counted live, so Unattributed falls to about zero on full days.`,
+        rows: catRows, series: cats.map(c => ({ key: c, label: c, color: HIP4_CATS[c] ?? '#475569' })), modes: ['stacked', 'share', 'cumulative'], word: 'face value in range',
       }) : null;
       const fees = dailyChart({ title: 'Fees', note: 'HIP-4 trading fees per UTC day (Hypedexer).', rows: hd, series: [{ key: 'fees', label: 'Fees', color: '#818cf8' }], word: 'fees in range', defaultRange: 'all' });
       const fills = dailyChart({ title: 'Fills', note: 'Fills per UTC day (Hypedexer; each trade has two fills).', rows: hd, series: [{ key: 'fills', label: 'Fills', color: '#fbbf24' }], format: countFmt, fmtFull: countFull, word: 'fills in range', defaultRange: 'all' });
@@ -2585,7 +2611,8 @@ export default function groups(kit) {
       });
       group.body.append(barList(ranked.slice(0, 12).map(([k, v], i) => ({ label: k, value: v, color: k === hlName ? '#66dfbf' : PALETTE[(i + 1) % PALETTE.length] })), all30, usd));
       mount(group, compChart);
-      group.body.append(sources(`<b>Volume, fills, fees, traders</b>: Hypedexer's HIP-4 analytics (daily, complete UTC days through ${dateLabel(hdLast?.date, true)}). Fills match hl.eco (46.3M vs 46M all-time). <b>Volume differs from hl.eco</b>: hl.eco counts face value ($1 per contract, $1.71B with settlements) and also shows cash traded ($1.19B); Hypedexer's volume is the cash value of buy-side fills, which no free source converts to face value for all past markets. DefiLlama reports less again. <b>Traders</b> differ too: Hypedexer counts every wallet with a fill (market makers included), about twice hl.eco's daily active traders. <b>Volume by category</b>: face value from Hyperliquid candles per outcome (coin "#" + outcome × 10), saved as markets are seen because settled markets drop out of Hyperliquid's list. <b>Competition</b>: DefiLlama notional volume for its Prediction Market category, Polymarket's products grouped (hl.eco uses Artemis; its HIP-4 share for the week of Nov 30 was 0.51%).${cs.loading ? ` Per-market history still loading (${cs.done}/${cs.total}).` : ''}`));
+      group.body.append(sources(`<b>Volume</b>: DefiLlama's Hyperliquid outcomes adapter, read from Hyperliquid's indexer. Face value = shares traded × $1, once per trade (its notional volume); dollars traded = price × shares, once per trade (its volume). Both leave out mints, burns and settlement payouts, so they match hl.eco with <i>Excl. settlement</i> selected. hl.eco's default view adds settlement payouts, which no free source publishes, so its headline is higher. <b>Volume by category</b> and <b>top markets</b>: face value per market from Hyperliquid (daily candles for listed markets, plus this dashboard's own count of every trade from Hyperliquid's trade stream since ${dateLabel(dayOf(data.live?.since ?? Date.now()), true)}, which catches markets that settle the same day). <b>Fills, fees, traders</b>: Hypedexer's HIP-4 analytics (fills match hl.eco: 46.3M vs 46M all-time; traders count every wallet with a fill, market makers included, about twice hl.eco's figure). <b>Competition</b>: DefiLlama notional volume for its Prediction Market category, Polymarket's products grouped (hl.eco uses Artemis).${cs.loading ? ` Per-market history still loading (${cs.done}/${cs.total}).` : ''}`));
+
     } };
   }
 

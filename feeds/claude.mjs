@@ -1039,6 +1039,81 @@ export default function register(kit) {
     return hip4Saved;
   }
 
+  // ---- Live HIP-4 face value per market, from Hyperliquid's trade stream ----
+  // Every HIP-4 trade appears on both sides of its outcome (buy Yes at p = sell No at 1 − p, same size and wallets), so the
+  // Yes side (coin "#" + outcome × 10) alone gives each trade once: face value = contracts traded, hl.eco's volume. Settled
+  // markets vanish from Hyperliquid (candles included), so recurring markets are only countable live, as they trade.
+  const HIP4_LIVE_FILE = new URL('claude-hip4-live.json', CACHE_DIR);
+  const hip4Live = { since: null, days: {}, uptime: {}, meta: {}, cut: {}, connected: false, coins: 0, lastTrade: 0 };
+  (function startHip4Live() {
+    if (typeof WebSocket !== 'function') return;
+    let socket = null, ping = null, subscribed = new Set(), loaded = false;
+    const recent = new Map();
+    const save = async () => {
+      if (!loaded) return;
+      await mkdir(CACHE_DIR, { recursive: true }).catch(() => {});
+      await writeFile(HIP4_LIVE_FILE, JSON.stringify({ since: hip4Live.since, days: hip4Live.days, uptime: hip4Live.uptime, meta: hip4Live.meta, cut: hip4Live.cut, recent: [...recent] })).catch(() => {});
+    };
+    const refreshMarkets = async () => {
+      const meta = await infoPost({ type: 'outcomeMeta' }).catch(() => null);
+      if (!meta?.outcomes) return;
+      const questionOf = new Map();
+      for (const q of meta.questions ?? []) for (const id of [...(q.namedOutcomes ?? []), q.fallbackOutcome].filter(x => x != null)) questionOf.set(id, q);
+      const want = new Set();
+      for (const o of meta.outcomes) {
+        hip4Live.meta[o.outcome] ??= { label: hip4Label(o), cat: hip4Category(o, questionOf), name: o.name };
+        want.add(`#${o.outcome * 10}`);
+      }
+      if (socket?.readyState !== 1) return;
+      for (const coin of subscribed) if (!want.has(coin)) { socket.send(JSON.stringify({ method: 'unsubscribe', subscription: { type: 'trades', coin } })); subscribed.delete(coin); }
+      for (const coin of want) if (!subscribed.has(coin) && subscribed.size < 700) { socket.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'trades', coin } })); subscribed.add(coin); }
+      hip4Live.coins = subscribed.size;
+    };
+    const connect = () => {
+      subscribed = new Set();
+      socket = new WebSocket('wss://api.hyperliquid.xyz/ws');
+      socket.onopen = () => {
+        hip4Live.connected = true;
+        refreshMarkets();
+        clearInterval(ping);
+        ping = setInterval(() => { if (socket?.readyState === 1) socket.send('{"method":"ping"}'); }, 50_000);
+      };
+      socket.onmessage = event => {
+        let message;
+        try { message = JSON.parse(event.data); } catch { return; }
+        if (message.channel !== 'trades' || !Array.isArray(message.data)) return;
+        for (const t of message.data) {
+          if (!subscribed.has(t.coin) || t.time < hip4Live.since) continue;
+          // Subscribing replays recent trades: skip what was already counted (before the last restart too).
+          const cut = hip4Live.cut[t.coin] ?? 0;
+          if (t.time < cut || recent.has(t.tid)) continue;
+          recent.set(t.tid, t.time);
+          hip4Live.cut[t.coin] = Math.max(cut, t.time);
+          const id = Math.floor(Number(t.coin.slice(1)) / 10);
+          const day = (hip4Live.days[dayOf(t.time)] ??= {});
+          const row = (day[id] ??= [0, 0]);
+          row[0] += num(t.sz);
+          row[1] += 1;
+          hip4Live.lastTrade = Math.max(hip4Live.lastTrade, t.time);
+        }
+      };
+      socket.onclose = () => { hip4Live.connected = false; clearInterval(ping); setTimeout(connect, 10_000); };
+      socket.onerror = () => socket.close();
+    };
+    readFile(HIP4_LIVE_FILE, 'utf8').then(text => {
+      const saved = JSON.parse(text);
+      Object.assign(hip4Live, { since: saved.since, days: saved.days ?? {}, uptime: saved.uptime ?? {}, meta: saved.meta ?? {}, cut: saved.cut ?? {} });
+      for (const [tid, time] of saved.recent ?? []) recent.set(tid, time);
+    }).catch(() => {}).finally(() => {
+      hip4Live.since ??= Date.now();
+      loaded = true;
+      connect();
+      setInterval(() => { if (hip4Live.connected) { const day = dayOf(Date.now()); hip4Live.uptime[day] = (hip4Live.uptime[day] ?? 0) + 60; } }, 60_000).unref?.();
+      setInterval(refreshMarkets, 2 * 60_000).unref?.();
+      setInterval(() => { for (const [tid, time] of recent) if (time < Date.now() - HOUR) recent.delete(tid); save(); }, 5 * 60_000).unref?.();
+    });
+  })();
+
   async function hip4(refresh) {
     const llama = (path, ttl = 1_800_000) => getFeed(`https://api.llama.fi/${path}`, refresh, {}, null, ttl).then(result => result.data).catch(() => null);
     const [hdAll, hdRecent] = await Promise.all([
@@ -1047,8 +1122,10 @@ export default function register(kit) {
     ]);
     const hdDays = new Map();
     for (const r of [...(hdAll?.data ?? []), ...(hdRecent?.data ?? [])]) hdDays.set(r.bucket.slice(0, 10), { date: r.bucket.slice(0, 10), fills: r.fills, volume: r.volume, buy: r.buy_volume, sell: r.sell_volume, fees: r.fees_usdc, traders: r.unique_users });
-    const [volume, notional, feeLabels, saved] = await Promise.all([
+    const [volume, face, notional, feeLabels, saved] = await Promise.all([
       llama('summary/dexs/hyperliquid-outcomes?dataType=dailyVolume'),
+      // DefiLlama's notional volume for HIP-4: shares traded × $1, once per trade, mints/burns/settlements excluded = hl.eco's face value.
+      llama('summary/dexs/hyperliquid-outcomes?dataType=dailyNotionalVolume'),
       llama('overview/dexs?excludeTotalDataChart=true&dataType=dailyNotionalVolume', 3 * HOUR),
       llama('v2/chart/fees/protocol/hyperliquid-outcomes/label-breakdown?dataType=dailyFees'),
       hip4Data(),
@@ -1068,17 +1145,23 @@ export default function register(kit) {
     }
     const fees = (Array.isArray(feeLabels) ? feeLabels : []).map(([t, row]) => ({ date: dayOf(Number(t) * 1000), outcome: num(row?.['Outcome Fees']), builder: num(row?.['Builder Code Fees']) })).filter(r => r.date < today);
     // Per outcome per day: [face value, trades, cash value of the Yes side].
-    const outcomes = Object.entries(saved.outcomes).map(([id, o]) => {
+    const metaOf = { ...hip4Live.meta, ...saved.outcomes };
+    const ids = new Set([...Object.keys(saved.outcomes), ...Object.values(hip4Live.days).flatMap(d => Object.keys(d))]);
+    const outcomes = [...ids].filter(id => metaOf[id]).map(id => {
+      const o = { live: false, ...metaOf[id] };
       const days = {};
       // Both sides of an outcome carry the same trades (Yes at p = No at 1 − p), so side 0 alone gives each trade once:
       // face value = contracts traded ( each, hl.eco's and Polymarket's convention), trades = candle count.
       for (const [date, [usdValue, n, contracts]] of Object.entries(saved.daily[`#${Number(id) * 10}`] ?? {})) days[date] = [contracts ?? 0, n, usdValue];
+      // The live stream catches markets that settle between candle reads; the larger count of the two is the complete one.
+      for (const [date, day] of Object.entries(hip4Live.days)) { const v = day[id]; if (v && (!days[date] || v[0] > days[date][0])) days[date] = [Math.round(v[0]), v[1], days[date]?.[2] ?? null]; }
       return { id: Number(id), ...o, days };
     }).filter(o => Object.keys(o.days).length);
     return {
       timestamp: Date.now(),
       data: {
-        volume: pairs(volume?.totalDataChart), volumeAllTime: volume?.totalAllTime ?? null, fees, competition, outcomes,
+        volume: pairs(volume?.totalDataChart), volumeAllTime: volume?.totalAllTime ?? null, face: pairs(face?.totalDataChart), fees, competition, outcomes,
+        live: { since: hip4Live.since, connected: hip4Live.connected, coins: hip4Live.coins, lastTrade: hip4Live.lastTrade, coverage: Object.fromEntries(Object.keys(hip4Live.days).map(d => [d, Math.min(1, (hip4Live.uptime[d] ?? 0) / (d === today ? Math.max(60, (Date.now() - dayStart(d)) / 1000) : 86_400))])) },
         hd: [...hdDays.values()].sort((a, b) => a.date.localeCompare(b.date)),
         candleStatus: { loading: Boolean(hip4Job), done: hip4Status.done, total: hip4Status.total, updated: saved.at || null, error: hip4Status.error },
       },
