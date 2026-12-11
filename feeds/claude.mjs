@@ -1172,8 +1172,8 @@ export default function register(kit) {
   // Hyperliquid publishes one LZ4 CSV per builder per UTC day (stats-data.hyperliquid.xyz/Mainnet/builder_fills).
   // Read day by day, oldest first, they give exact per-builder volume, builder fees, fills and traders, the exact
   // number of wallets that traded through any builder code that day, and the first day each wallet ever did.
-  const BUILDER_DAYS_FILE = new URL('claude-builder-days.json', CACHE_DIR);
-  const BUILDER_USERS_FILE = new URL('claude-builder-users.json', CACHE_DIR);
+  const BUILDER_DAYS_FILE = new URL('claude-builder-days-v2.json', CACHE_DIR);
+  const BUILDER_USERS_FILE = new URL('claude-builder-users-v2.json', CACHE_DIR);
   const BUILDERS_FROM = '2025-07-01';
   let bState = null;
   let bUsers = null;
@@ -1235,7 +1235,8 @@ export default function register(kit) {
     }
     return o;
   }
-  // Builder addresses: DefiLlama's builder list (names and start dates) plus Hypedexer's current top builders.
+  // Builder addresses: DefiLlama's builder list (names and start dates) plus every builder Hypedexer knows (/builders/list, about
+  // 2,100). All of them are needed for traders: on 2026-12-09 the 248 largest gave 44,156 wallets, all 2,137 gave 46,718 (hl.eco ~46.8K).
   async function builderDirectory() {
     const prettify = key => key.replace(/-(perps|app)$/i, '').split(/[-_]/).map(w => w ? w[0].toUpperCase() + w.slice(1) : w).join(' ');
     const dir = { ...(bState.builders ?? {}) };
@@ -1254,6 +1255,13 @@ export default function register(kit) {
       }
     } catch { /* keep the saved list */ }
     try {
+      const r = await hypedexer('/builders/list');
+      const list = Array.isArray(r.data) ? r.data : r.data?.builders ?? [];
+      for (const b of list) {
+        const a = String(b.address ?? b.builder ?? '').toLowerCase();
+        if (/^0x[0-9a-f]{40}$/.test(a) && !dir[a]) dir[a] = { name: b.name || b.builderName || `${a.slice(0, 6)}…${a.slice(-4)}`, fromHd: true };
+      }
+      await sleep(1_200);
       for (const sort of ['builder_fees', 'unique_users', 'volume']) {
         const r = await hypedexer(`/builders/top?timeframe=30d&sort=${sort}&limit=80`);
         for (const b of r.data?.builders ?? []) {
@@ -1314,7 +1322,7 @@ export default function register(kit) {
     await loadBuilderState();
     if (bJob) return;
     bJob = (async () => {
-      if (Date.now() - (bState.listAt ?? 0) > 7 * DAY || !Object.keys(bState.builders ?? {}).length) {
+      if (Date.now() - (bState.listAt ?? 0) > 14 * DAY || !Object.keys(bState.builders ?? {}).length) {
         bState.builders = await builderDirectory();
         bState.listAt = Date.now();
       }
@@ -1329,7 +1337,7 @@ export default function register(kit) {
         bStatus.day = day;
         const results = {};
         const queue = addresses.filter(a => !bState.builders[a].start || bState.builders[a].start <= day);
-        const workers = Array.from({ length: 10 }, async () => {
+        const workers = Array.from({ length: 16 }, async () => {
           while (queue.length) {
             const a = queue.shift();
             const r = await builderDay(a, day).catch(() => builderDay(a, day));
