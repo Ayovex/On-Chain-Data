@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Daily Hyperliquid and on-chain market data.">
+  <title>Daily Desk</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="top-inner">
+      <a class="brand" href="#hyperliquid" aria-label="Daily Desk home"><span class="brand-mark" aria-hidden="true"></span>Daily Desk</a>
+      <nav class="primary-nav" aria-label="Dashboard sections">
+        <a href="#hyperliquid" data-section="hyperliquid">Hyperliquid</a>
+        <a href="#on-chain" data-section="on-chain">On-chain</a>
+      </nav>
+      <button id="refresh" class="refresh" type="button">Refresh</button>
+    </div>
+  </header>
+  <main class="page" id="main">
+    <div class="page-head">
+      <div>
+        <h1 id="heading">Hyperliquid</h1>
+        <p id="description">Markets, HYPE supply and staking, burns, revenue, and the apps built on Hyperliquid.</p>
+      </div>
+      <div class="page-meta">
+        <a href="https://tehcscreener.com/api" target="_blank" rel="noopener">Tehcscreener API</a>
+        <span id="refresh-status" role="status" aria-live="polite"></span>
+      </div>
+    </div>
+    <nav id="view-tabs" class="view-tabs" aria-label="Dashboard views"></nav>
+    <section class="groups" id="section-hyperliquid" aria-labelledby="heading"></section>
+    <section class="groups" id="section-on-chain" aria-labelledby="heading" hidden></section>
+    <noscript><p>Enable JavaScript to load the dashboard and its charts.</p></noscript>
+  </main>
+</body>
+</html>
